@@ -1,4 +1,52 @@
+import pytest
+
 from avito_personal_mcp.favorites import normalize_favorite
+
+HREF = "/nizhniy_novgorod/tovary_dlya_kompyutera/zhestkiy_disk_wd_14tbtb_100_8183352498?context=x"
+
+
+@pytest.mark.parametrize("noise", [["+400 бонусов"], []])
+def test_normalize_favorite_skips_cashback_badge_link(noise) -> None:
+    # Observed: the first listing link wraps the cashback badge, not the title.
+    result = normalize_favorite(
+        {
+            "marker": "item-8183352498",
+            "lines": [
+                "+400 бонусов",
+                "Жёсткий диск WD 14тб/TB (100%)",
+                "20 000 ₽",
+                "Нижегородская обл., Нижний Новгород, ул. Богдановича, 4к1",
+                "р-н Нижегородский",
+                "25 ноября, 7:19",
+            ],
+            "links": [
+                {"href": HREF, "text": "+400 бонусов"},
+                {"href": HREF, "text": "Жёсткий диск WD 14тб/TB (100%)"},
+            ],
+            "noise": noise,
+        },
+        "https://www.avito.ru",
+    )
+
+    assert result["title"] == "Жёсткий диск WD 14тб/TB (100%)"
+    assert result["price"] == "20 000 ₽"
+    assert result["location"] == (
+        "Нижегородская обл., Нижний Новгород, ул. Богдановича, 4к1 р-н Нижегородский"
+    )
+    assert result["date"] == "25 ноября, 7:19"
+
+
+def test_normalize_favorite_does_not_use_badge_as_title_fallback() -> None:
+    result = normalize_favorite(
+        {
+            "marker": "item-8183352498",
+            "lines": ["+1 200 бонусов", "Диск", "20 000 ₽"],
+            "links": [{"href": HREF, "text": "+1 200 бонусов"}],
+            "noise": ["+1 200 бонусов"],
+        },
+        "https://www.avito.ru",
+    )
+    assert result["title"] == "Диск"
 
 
 def test_normalize_favorite_with_location_and_date() -> None:

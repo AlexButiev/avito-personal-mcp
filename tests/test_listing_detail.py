@@ -3,7 +3,10 @@ import pytest
 from avito_personal_mcp.listing_detail import (
     ListingDetailError,
     extract_listing_id,
+    fetch_listing_images,
+    image_format_from_content_type,
     normalize_detail,
+    normalize_image_urls,
     resolve_listing_url,
 )
 
@@ -46,7 +49,157 @@ def test_normalize_detail():
         "params": ["Condition: used", "Brand: Example"],
         "seller_name": "Seller",
         "state": "inactive",
+        "reserved": False,
+        "delivery_available": False,
+        "image_urls": [],
     }
+
+
+def test_normalize_detail_reports_reserve_delivery_and_images():
+    raw = {
+        "title": "Disk",
+        "reserved": True,
+        "delivery_button": True,
+        "images": [
+            {
+                "1280x960": "https://10.img.avito.st/image/1/big-a",
+                "640x480": "https://10.img.avito.st/image/1/mid-a",
+            },
+            {"640x480": "https://20.img.avito.st/image/1/mid-b"},
+            "https://30.img.avito.st/image/1/dom-c",
+        ],
+    }
+
+    detail = normalize_detail(raw, 1, "https://www.avito.ru/x_1")
+
+    assert detail["reserved"] is True
+    assert detail["delivery_available"] is True
+    assert detail["image_urls"] == [
+        "https://10.img.avito.st/image/1/big-a",
+        "https://20.img.avito.st/image/1/mid-b",
+        "https://30.img.avito.st/image/1/dom-c",
+    ]
+
+
+def test_normalize_detail_treats_truthy_non_bool_flags_as_false():
+    detail = normalize_detail(
+        {"reserved": "yes", "delivery_button": 1}, 1, "https://www.avito.ru/x_1"
+    )
+    assert detail["reserved"] is False
+    assert detail["delivery_available"] is False
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://10.img.avito.st/image/1/a",  # not https
+        "https://evil.example/image.jpg",
+        "https://avito.st.evil.example/a.jpg",
+        "https://img.avito.ru/a.jpg",
+        "javascript:alert(1)",
+        "",
+    ],
+)
+def test_normalize_image_urls_rejects_non_avito_hosts(url):
+    assert normalize_image_urls([url, {"1280x960": url}]) == []
+
+
+def test_normalize_image_urls_deduplicates_and_caps():
+    urls = [f"https://10.img.avito.st/image/1/{i}" for i in range(40)]
+    result = normalize_image_urls(urls + urls)
+    assert result == urls[:30]
+
+
+def test_normalize_image_urls_ignores_non_list():
+    assert normalize_image_urls(None) == []
+    assert normalize_image_urls({"1280x960": "https://10.img.avito.st/a"}) == []
+
+
+@pytest.mark.parametrize(
+    ("content_type", "expected"),
+    [
+        ("image/jpeg", "jpeg"),
+        ("image/webp; charset=binary", "webp"),
+        ("IMAGE/PNG", "png"),
+        ("image/svg+xml", None),
+        ("text/html", None),
+        (None, None),
+    ],
+)
+def test_image_format_from_content_type(content_type, expected):
+    assert image_format_from_content_type(content_type) == expected
+
+
+class _FakeResponse:
+    def __init__(self, ok=True, content_type="image/jpeg", body=b"\xff\xd8jpeg"):
+        self.ok = ok
+        self.headers = {"content-type": content_type}
+        self._body = body
+
+    async def body(self):
+        return self._body
+
+
+class _FakeImagePage:
+    def __init__(self, responses):
+        self.responses = responses
+        self.visited = []
+        self.closed = False
+
+    async def goto(self, url, wait_until=None):
+        self.visited.append(url)
+        return self.responses.get(url)
+
+    async def wait_for_timeout(self, ms):
+        return None
+
+    async def close(self):
+        self.closed = True
+
+
+class _FakeContext:
+    def __init__(self, image_page):
+        self.image_page = image_page
+
+    async def new_page(self):
+        return self.image_page
+
+
+class _FakeUserPage:
+    def __init__(self, image_page):
+        self.context = _FakeContext(image_page)
+
+
+async def test_fetch_listing_images_uses_separate_tab_and_skips_bad_responses():
+    good = "https://10.img.avito.st/image/1/good"
+    html = "https://10.img.avito.st/image/1/html"
+    missing = "https://10.img.avito.st/image/1/missing"
+    extra = "https://10.img.avito.st/image/1/extra"
+    image_page = _FakeImagePage(
+        {
+            good: _FakeResponse(),
+            html: _FakeResponse(content_type="text/html"),
+            missing: _FakeResponse(ok=False),
+            extra: _FakeResponse(),
+        }
+    )
+
+    result = await fetch_listing_images(
+        _FakeUserPage(image_page),
+        ["https://evil.example/x.jpg", good, html, missing, extra],
+        max_images=3,
+    )
+
+    assert result == [(good, b"\xff\xd8jpeg", "jpeg")]
+    assert image_page.visited == [good, html, missing]  # off-host URL never requested
+    assert image_page.closed is True
+
+
+async def test_fetch_listing_images_without_targets_opens_no_tab():
+    image_page = _FakeImagePage({})
+    assert await fetch_listing_images(_FakeUserPage(image_page), [], 5) == []
+    assert image_page.visited == []
+    assert image_page.closed is False
 
 
 async def test_resolve_listing_url_uses_exact_public_url_without_own_listing_lookup(

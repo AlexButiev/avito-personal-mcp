@@ -16,6 +16,10 @@ from avito_personal_mcp.navigation import (
 
 LISTING_ID_RE = re.compile(r"(?:^|_)(\d{4,})(?:$|[/?#])")
 
+# Size keys observed in Avito's rendered gallery data, largest first.
+IMAGE_SIZE_PREFERENCE = ("1280x960", "640x480", "150x110", "75x55")
+MAX_IMAGE_URLS = 30
+
 
 class ListingDetailError(RuntimeError):
     """Raised when a listing detail page cannot be resolved or parsed safely."""
@@ -72,6 +76,43 @@ async def resolve_listing_url(page: Page, origin: str, reference: int | str) -> 
     )
 
 
+def is_avito_image_url(value: object) -> bool:
+    """Accept only HTTPS image URLs served from Avito's static image hosts."""
+
+    if not isinstance(value, str):
+        return False
+    parsed = urlparse(value)
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and (host == "avito.st" or host.endswith(".avito.st"))
+
+
+def normalize_image_urls(raw_images: object) -> list[str]:
+    """Pick the largest observed size for each gallery image, keeping only Avito hosts.
+
+    Items are either ``{"1280x960": url, "640x480": url, ...}`` mappings from the
+    page's gallery data or plain URL strings from rendered gallery ``<img>`` tags.
+    """
+
+    if not isinstance(raw_images, list):
+        return []
+
+    urls: list[str] = []
+    for item in raw_images:
+        candidate: object = None
+        if isinstance(item, dict):
+            for size in IMAGE_SIZE_PREFERENCE:
+                if is_avito_image_url(item.get(size)):
+                    candidate = item[size]
+                    break
+        elif isinstance(item, str):
+            candidate = item
+        if is_avito_image_url(candidate) and candidate not in urls:
+            urls.append(candidate)  # type: ignore[arg-type]
+        if len(urls) >= MAX_IMAGE_URLS:
+            break
+    return urls
+
+
 def normalize_detail(raw: dict[str, Any], listing_id: int, url: str) -> dict[str, Any]:
     """Normalize safe listing metadata collected from stable DOM markers."""
 
@@ -107,6 +148,9 @@ def normalize_detail(raw: dict[str, Any], listing_id: int, url: str) -> dict[str
         "params": normalized_params,
         "seller_name": clean("seller_name"),
         "state": state,
+        "reserved": raw.get("reserved") is True,
+        "delivery_available": raw.get("delivery_button") is True,
+        "image_urls": normalize_image_urls(raw.get("images")),
     }
 
 
@@ -152,6 +196,49 @@ async def discover_listing_detail(
                 '[data-marker="item-view-seller/title-info"]'
             ].join(', ');
 
+            const hasText = (selector, re) => {
+                const root = document.querySelector(selector);
+                if (!root) return false;
+                const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+                for (let node; (node = walker.nextNode());) {
+                    if (re.test((node.textContent || '').trim())) return true;
+                }
+                return false;
+            };
+
+            // Observed: a reserved listing shows "Товар зарезервирован" in the
+            // safe-deal card and "Забронировано" in the contacts block.
+            const reserved =
+                hasText('[data-marker="safedeal-item-card"]', /^Товар зарезервирован$/i)
+                || hasText('[data-marker="item-view/item-view-contacts"]', /^Забронировано$/i);
+
+            // Gallery: the page's own gallery data lists every photo with all
+            // sizes; rendered <img> tags are lazy, so they are only a fallback.
+            const images = [];
+            const loader = window.__staticRouterHydrationData?.loaderData;
+            if (loader && typeof loader === 'object') {
+                for (const value of Object.values(loader)) {
+                    const list = value?.buyerItem?.item?.imageUrls;
+                    if (Array.isArray(list)) {
+                        for (const entry of list) {
+                            if (entry && typeof entry === 'object') {
+                                images.push(Object.fromEntries(
+                                    Object.entries(entry).filter(([, v]) => typeof v === 'string')
+                                ));
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            if (!images.length) {
+                const gallery = document.querySelector('[data-marker="item-view/main-gallery"]');
+                for (const img of gallery ? gallery.querySelectorAll('img') : []) {
+                    const src = img.currentSrc || img.src;
+                    if (src && img.naturalWidth >= 400) images.push(src);
+                }
+            }
+
             return {
                 title: text('[data-marker="item-view/title-info"]')
                     || text('[data-marker="item-view-seller/title-info"]'),
@@ -167,6 +254,11 @@ async def discover_listing_detail(
                     document.querySelector('[data-marker="activate-item-button"]')
                 ),
                 has_title_marker: Boolean(document.querySelector(titleMarker)),
+                reserved,
+                delivery_button: Boolean(
+                    document.querySelector('[data-marker="delivery-item-button-main"]')
+                ),
+                images,
             };
         }
         """
@@ -180,3 +272,55 @@ async def discover_listing_detail(
         )
 
     return normalize_detail(raw, listing_id, url)
+
+
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+IMAGE_FETCH_PAUSE_MS = 400
+
+
+def image_format_from_content_type(content_type: str | None) -> str | None:
+    """Map an image Content-Type to the short format name, or None if not an image."""
+
+    if not content_type:
+        return None
+    mime = content_type.split(";", 1)[0].strip().lower()
+    if not mime.startswith("image/"):
+        return None
+    fmt = mime.removeprefix("image/")
+    return fmt if fmt in {"jpeg", "png", "webp", "gif"} else None
+
+
+async def fetch_listing_images(
+    page: Page,
+    image_urls: list[str],
+    max_images: int,
+) -> list[tuple[str, bytes, str]]:
+    """Download listing photos through the user's browser (same network path and proxy).
+
+    Uses a short-lived separate tab so the user's Avito tab is not navigated away.
+    Returns ``(url, bytes, format)`` for each image that loaded successfully.
+    """
+
+    images: list[tuple[str, bytes, str]] = []
+    targets = [u for u in image_urls if is_avito_image_url(u)][:max_images]
+    if not targets:
+        return images
+
+    image_page = await page.context.new_page()
+    try:
+        for index, image_url in enumerate(targets):
+            if index:
+                await image_page.wait_for_timeout(IMAGE_FETCH_PAUSE_MS)
+            response = await image_page.goto(image_url, wait_until="load")
+            if response is None or not response.ok:
+                continue
+            fmt = image_format_from_content_type(response.headers.get("content-type"))
+            if fmt is None:
+                continue
+            body = await response.body()
+            if not body or len(body) > MAX_IMAGE_BYTES:
+                continue
+            images.append((image_url, body, fmt))
+    finally:
+        await image_page.close()
+    return images
