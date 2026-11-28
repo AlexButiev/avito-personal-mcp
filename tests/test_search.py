@@ -14,7 +14,127 @@ from avito_personal_mcp.search import (
     _validate_observed_result_options,
     normalize_search_result,
     validate_search_options,
+    validate_search_url,
 )
+
+ORIGIN = "https://www.avito.ru"
+
+
+def test_validate_search_url_keeps_query_and_drops_fragment() -> None:
+    url = (
+        "https://www.avito.ru/rostov-na-donu/tovary_dlya_kompyutera/komplektuyuschie/"
+        "zhestkie_diski-ASgBAgICAkTGB~pm7gmwZw?cd=1&f=ASgB&q=14+тб+hdd#top"
+    )
+    assert validate_search_url(url, ORIGIN) == url.split("#", 1)[0]
+
+
+def test_validate_search_url_without_query() -> None:
+    assert (
+        validate_search_url("  https://www.avito.ru/moskva/noutbuki  ", ORIGIN)
+        == "https://www.avito.ru/moskva/noutbuki"
+    )
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "",
+        "   ",
+        "https://evil.example/moskva?q=x",
+        "http://www.avito.ru/moskva?q=x",
+        "https://user:pass@www.avito.ru/moskva?q=x",
+        "https://www.avito.ru/",
+        "https://www.avito.ru",
+        "https://www.avito.ru/profile/messenger",
+        "https://www.avito.ru/favorites",
+        "https://www.avito.ru/account/settings",
+        "https://www.avito.ru/additem",
+        "/moskva?q=relative",
+        "javascript:alert(1)",
+    ],
+)
+def test_validate_search_url_rejects_unsafe_or_private(url: str) -> None:
+    with pytest.raises(SearchDiscoveryError):
+        validate_search_url(url, ORIGIN)
+
+
+def test_validate_search_url_allows_public_paths_sharing_private_prefix_text() -> None:
+    # "/profiles-..." or "/users_guide" are not the private "/profile" or "/user" sections.
+    assert validate_search_url("https://www.avito.ru/userskie_veschi?q=1", ORIGIN).endswith(
+        "?q=1"
+    )
+
+
+def test_validate_search_url_rejects_overlong_url() -> None:
+    with pytest.raises(SearchDiscoveryError, match="too long"):
+        validate_search_url("https://www.avito.ru/moskva?q=" + "x" * 5000, ORIGIN)
+
+
+class _UrlSearchPage:
+    def __init__(self, final_url: str, status: int = 200) -> None:
+        self.url = "https://www.avito.ru/"
+        self.final_url = final_url
+        self.status = status
+        self.visited: list[str] = []
+
+    async def goto(self, url, wait_until=None, timeout=None):
+        self.visited.append(url)
+        self.url = self.final_url
+
+        class _Resp:
+            status = self.status
+
+        return _Resp()
+
+    async def evaluate(self, script, *args):
+        if args:
+            return {
+                "hasSerp": True,
+                "items": [
+                    {
+                        "id": "8434255586",
+                        "href": "/yoshkar-ola/x/hdd_8434255586",
+                        "title": "HC530",
+                        "price": "19 999 ₽",
+                        "reserved": False,
+                    }
+                ],
+            }
+        return {"title": "14 тб hdd в Ростове-на-Дону", "count": "306"}
+
+
+async def test_search_by_url_opens_exact_url_and_parses(monkeypatch) -> None:
+    async def ready(page, operation):
+        return None
+
+    monkeypatch.setattr(search, "_wait_for_hydrated_results", ready)
+    url = "https://www.avito.ru/rostov-na-donu/x?q=14+тб+hdd&f=AB"
+    page = _UrlSearchPage(final_url=url)
+
+    found = await search.search_avito_by_url(page, ORIGIN, url, limit=5)
+
+    assert page.visited == [url]
+    assert found["page_title"] == "14 тб hdd в Ростове-на-Дону"
+    assert found["total_text"] == "306"
+    assert [r["id"] for r in found["results"]] == [8434255586]
+
+
+async def test_search_by_url_rejects_off_origin_redirect(monkeypatch) -> None:
+    async def ready(page, operation):
+        return None
+
+    monkeypatch.setattr(search, "_wait_for_hydrated_results", ready)
+    page = _UrlSearchPage(final_url="https://evil.example/x")
+    with pytest.raises(SearchDiscoveryError, match="redirected"):
+        await search.search_avito_by_url(page, ORIGIN, "https://www.avito.ru/moskva?q=x")
+
+
+async def test_search_by_url_rejects_http_error_and_bad_limit(monkeypatch) -> None:
+    page = _UrlSearchPage(final_url="https://www.avito.ru/moskva?q=x", status=429)
+    with pytest.raises(SearchDiscoveryError, match="429"):
+        await search.search_avito_by_url(page, ORIGIN, "https://www.avito.ru/moskva?q=x")
+    with pytest.raises(SearchDiscoveryError, match="limit"):
+        await search.search_avito_by_url(page, ORIGIN, "https://www.avito.ru/moskva?q=x", 0)
 
 
 def test_validate_search_options_returns_only_supported_values() -> None:
@@ -67,7 +187,17 @@ def test_normalize_search_result() -> None:
         "location": "Сыктывкар",
         "date": "сегодня в 10:00",
         "seller": "Частное лицо",
+        "reserved": False,
     }
+
+
+@pytest.mark.parametrize(("flag", "expected"), [(True, True), (False, False), ("true", False)])
+def test_normalize_search_result_reports_reserved_badge(flag: object, expected: bool) -> None:
+    result = normalize_search_result(
+        {"id": "1234567890", "href": "/item_1234567890", "reserved": flag},
+        "https://www.avito.ru",
+    )
+    assert result["reserved"] is expected
 
 
 def test_normalize_search_result_allows_missing_optional_text() -> None:

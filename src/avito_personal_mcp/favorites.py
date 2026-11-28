@@ -20,6 +20,9 @@ class FavoritesDiscoveryError(RuntimeError):
 
 
 CARD_MARKER_RE = re.compile(r"^item-(\d+)$")
+# Observed: favorites cards carry a cashback badge ("+400 бонусов") inside an
+# extra link to the listing, ahead of the real title link.
+BONUS_TEXT_RE = re.compile(r"^\+\s*[\d\s ]+\s*бонус", re.IGNORECASE)
 DATE_RE = re.compile(
     r"^(?:сегодня|вчера|\d{1,2}\s+[а-яё]+)(?:,?\s+в?\s*\d{1,2}:\d{2})?$",
     re.IGNORECASE,
@@ -50,6 +53,12 @@ def normalize_favorite(raw: dict[str, Any], origin: str) -> dict[str, Any]:
         raise FavoritesDiscoveryError("Favorite card marker has no valid listing id")
     listing_id = match.group(1)
 
+    noise_raw = raw.get("noise")
+    noise = {text for text in (_clean(item) for item in noise_raw or []) if text}
+
+    def is_noise(text: str | None) -> bool:
+        return bool(text) and (text in noise or bool(BONUS_TEXT_RE.match(text or "")))
+
     links = raw.get("links")
     if not isinstance(links, list):
         raise FavoritesDiscoveryError("Favorite card has no links")
@@ -67,7 +76,7 @@ def normalize_favorite(raw: dict[str, Any], origin: str) -> dict[str, Any]:
 
         href = candidate
         text = _clean(link.get("text"))
-        if text:
+        if text and not is_noise(text):
             title = text
             break
 
@@ -75,7 +84,9 @@ def normalize_favorite(raw: dict[str, Any], origin: str) -> dict[str, Any]:
         raise FavoritesDiscoveryError("Favorite card has no listing URL")
 
     lines_raw = raw.get("lines")
-    lines = [line for line in (_clean(item) for item in lines_raw or []) if line]
+    lines = [
+        line for line in (_clean(item) for item in lines_raw or []) if line and not is_noise(line)
+    ]
     if title is None and lines:
         title = lines[0]
     if title is None:
@@ -137,6 +148,9 @@ async def discover_favorites(page: Page, origin: str) -> list[dict[str, Any]]:
                         href: a.getAttribute('href'),
                         text: (a.textContent || '').trim() || null,
                     })),
+                    noise: [...card.querySelectorAll('[data-marker*="bonus"]')]
+                        .map(el => (el.textContent || '').trim())
+                        .filter(Boolean),
                 })),
             };
         }

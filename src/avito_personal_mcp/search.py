@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import re
 from typing import Any, TypedDict
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from playwright.async_api import Page
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
-from avito_personal_mcp.navigation import canonical_same_origin_url
+from avito_personal_mcp.navigation import canonical_same_origin_url, is_same_origin
 
 
 class SearchDiscoveryError(RuntimeError):
@@ -114,6 +114,7 @@ def normalize_search_result(raw: dict[str, Any], origin: str) -> dict[str, Any]:
         "location": clean("location"),
         "date": clean("date"),
         "seller": clean("seller"),
+        "reserved": raw.get("reserved") is True,
     }
 
 
@@ -361,6 +362,14 @@ async def search_avito(
     if options["sort"] is not None:
         await _apply_sort(page, options["sort"])
 
+    results = await _extract_results(page, origin, limit)
+    _validate_observed_result_options(results, options)
+    return results
+
+
+async def _extract_results(page: Page, origin: str, limit: int) -> list[dict[str, Any]]:
+    """Parse up to ``limit`` result cards from the current hydrated SERP."""
+
     raw = await page.evaluate(
         r"""
         (limit) => {
@@ -392,6 +401,17 @@ async def search_avito(
                 return titleEl.parentElement;
             };
 
+            // Observed: reserved cards carry a "Забронировано" badge inside item-image.
+            const isReserved = (card) => {
+                const image = card?.querySelector('[data-marker="item-image"]');
+                if (!image) return false;
+                const walker = document.createTreeWalker(image, NodeFilter.SHOW_TEXT);
+                for (let node; (node = walker.nextNode());) {
+                    if (/^Забронировано$/i.test((node.textContent || '').trim())) return true;
+                }
+                return false;
+            };
+
             const titles = [...root.querySelectorAll('[data-marker="item-title"]')];
             const items = titles.slice(0, limit).map(titleEl => {
                 const card = findCard(titleEl);
@@ -405,6 +425,9 @@ async def search_avito(
                     location: text(card, 'item-location'),
                     date: text(card, 'item-date'),
                     seller: text(card, 'seller-info/summary'),
+                    // The badge sits in the image column, outside the price block
+                    // that findCard() may stop at, so check the whole item card.
+                    reserved: isReserved(titleEl.closest('[data-marker="item"]') || card),
                 };
             });
 
@@ -434,5 +457,96 @@ async def search_avito(
         except SearchDiscoveryError:
             continue
 
-    _validate_observed_result_options(results, options)
     return results
+
+
+# Same-origin paths that are private/account pages rather than public catalog
+# searches. A search-by-URL request must never navigate to these.
+PRIVATE_PATH_PREFIXES = (
+    "/profile",
+    "/favorites",
+    "/account",
+    "/additem",
+    "/messenger",
+    "/orders",
+    "/paid-services",
+    "/user",
+)
+MAX_SEARCH_URL_LENGTH = 4096
+
+
+def validate_search_url(url: str, origin: str) -> str:
+    """Accept an exact public Avito catalog/search URL; keep its query, drop the fragment.
+
+    The URL is taken as the user copied it from the browser (region, category and
+    filters live in its path/query). It is never constructed or modified here.
+    """
+
+    if not isinstance(url, str) or not url.strip():
+        raise SearchDiscoveryError("Search URL must be a non-empty string")
+    text = url.strip()
+    if len(text) > MAX_SEARCH_URL_LENGTH:
+        raise SearchDiscoveryError("Search URL is too long")
+
+    parsed = urlparse(text)
+    if parsed.username or parsed.password:
+        raise SearchDiscoveryError("Search URL must not contain user information")
+    try:
+        base = canonical_same_origin_url(text, origin)
+    except ValueError as exc:
+        raise SearchDiscoveryError("Search URL is outside the configured Avito origin") from exc
+
+    path = parsed.path or "/"
+    if path == "/" or any(
+        path == prefix or path.startswith(prefix + "/") for prefix in PRIVATE_PATH_PREFIXES
+    ):
+        raise SearchDiscoveryError("Search URL must point to a public Avito catalog page")
+
+    return f"{base}?{parsed.query}" if parsed.query else base
+
+
+async def search_avito_by_url(
+    page: Page,
+    origin: str,
+    url: str,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Open an exact Avito search URL and parse the rendered results page."""
+
+    if not 1 <= limit <= 50:
+        raise SearchDiscoveryError("Search limit must be between 1 and 50")
+    safe_url = validate_search_url(url, origin)
+
+    try:
+        response = await page.goto(safe_url, wait_until="domcontentloaded", timeout=15_000)
+    except PlaywrightTimeoutError as exc:
+        raise SearchDiscoveryError("Avito search page did not reach DOM content in time") from exc
+    if response is not None and response.status >= 400:
+        raise SearchDiscoveryError(f"Avito search page returned HTTP {response.status}")
+
+    await _wait_for_hydrated_results(page, "search URL")
+    if not is_same_origin(page.url, origin):
+        raise SearchDiscoveryError("Avito search URL redirected outside the configured origin")
+
+    heading = await page.evaluate(
+        """
+        () => {
+            const text = (selector) => {
+                const el = document.querySelector(selector);
+                return el ? (el.textContent || '').trim() || null : null;
+            };
+            return {
+                title: text('[data-marker="page-title/text"]'),
+                count: text('[data-marker="page-title/count"]'),
+            };
+        }
+        """
+    )
+    results = await _extract_results(page, origin, limit)
+    if not isinstance(heading, dict):
+        heading = {}
+    return {
+        "page_title": heading.get("title") if isinstance(heading.get("title"), str) else None,
+        "total_text": heading.get("count") if isinstance(heading.get("count"), str) else None,
+        "results": results,
+    }
