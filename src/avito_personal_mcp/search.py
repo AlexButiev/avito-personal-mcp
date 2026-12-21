@@ -6,10 +6,10 @@ import re
 from typing import Any, TypedDict
 from urllib.parse import urljoin
 
-from playwright.async_api import Page
+from playwright.async_api import BrowserContext, Page
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
-from avito_personal_mcp.navigation import canonical_same_origin_url
+from avito_personal_mcp.navigation import canonical_same_origin_url, is_same_origin
 
 
 class SearchDiscoveryError(RuntimeError):
@@ -306,20 +306,22 @@ async def _submit_search_form(page: Page, origin: str, query: str) -> None:
     if response is not None and response.status >= 400:
         raise SearchDiscoveryError(f"Avito home page returned HTTP {response.status}")
 
-    search_input = page.locator(SEARCH_INPUT_SELECTOR).first
-    submit_button = page.locator(SEARCH_SUBMIT_SELECTOR).first
-    if not await search_input.count() or not await submit_button.count():
-        raise SearchDiscoveryError("Avito search form did not match the observed page structure")
-
-    await search_input.fill(query)
-
-    # Avito can render an enabled button before the client-side search action
-    # has finished attaching after a value change. Waiting for that observed UI
-    # settling interval before the one normal click is more reliable than
-    # guessing URL state or issuing a duplicate action.
-    await page.wait_for_timeout(1_500)
-    before_url = page.url
-    await submit_button.click()
+    search_input = page.locator(SEARCH_INPUT_SELECTOR + ":visible").first
+    submit_button = page.locator(SEARCH_SUBMIT_SELECTOR + ":visible").first
+    try:
+        await page.wait_for_load_state("load", timeout=10_000)
+        await search_input.click(timeout=5_000)
+        await search_input.fill(query, timeout=5_000)
+        await page.wait_for_timeout(1_500)
+        if await search_input.input_value(timeout=3_000) != query:
+            raise SearchDiscoveryError("Avito did not retain the search query")
+        before_url = page.url
+        if await submit_button.is_visible():
+            await submit_button.click(timeout=5_000)
+        else:
+            await search_input.press("Enter", timeout=5_000)
+    except PlaywrightTimeoutError as exc:
+        raise SearchDiscoveryError("Avito search form was not ready") from exc
     try:
         await page.wait_for_url(lambda url: str(url) != before_url, timeout=10_000)
     except PlaywrightTimeoutError as exc:
@@ -361,6 +363,73 @@ async def search_avito(
     if options["sort"] is not None:
         await _apply_sort(page, options["sort"])
 
+    results = await _read_cards(page, origin, limit)
+    _validate_observed_result_options(results, options)
+    return results
+
+
+async def read_current_results(
+    contexts: list[BrowserContext], origin: str, limit: int,
+    min_price: int | None, max_price: int | None,
+    *, next_page: bool = False,
+) -> list[dict[str, Any]]:
+    """Читает единственную открытую выдачу и фильтрует цены локально."""
+    if not 1 <= limit <= 50:
+        raise SearchDiscoveryError("Search limit must be between 1 and 50")
+    validate_search_options(min_price, max_price, None)
+    pages = [
+        page for context in contexts for page in context.pages
+        if is_same_origin(page.url, origin) and await page.locator(SERP_SELECTOR).count()
+    ]
+    if len(pages) != 1:
+        raise SearchDiscoveryError("Open exactly one Avito results page")
+    cards = await _read_cards(pages[0], origin, 50)
+    if next_page:
+        cards = await _next_cards(pages[0], origin, {card["id"] for card in cards})
+    if min_price is None and max_price is None:
+        return cards[:limit]
+    return [
+        card for card in cards
+        if (price := _display_price_as_int(card["price"])) is not None
+        and (min_price is None or price >= min_price)
+        and (max_price is None or price <= max_price)
+    ][:limit]
+
+
+async def _next_cards(page: Page, origin: str, previous: set[int]) -> list[dict[str, Any]]:
+    """Переходит по видимой ссылке и проверяет номер страницы и смену карточек."""
+    pager = page.locator('[data-marker="pagination-button"]:visible')
+    current = pager.locator(
+        '[data-marker^="pagination-button/page("][aria-current="page"]:visible'
+    )
+    if await current.count() != 1:
+        raise SearchDiscoveryError("Cannot identify the current results page")
+    number = (await current.inner_text()).strip()
+    if not number.isdecimal():
+        raise SearchDiscoveryError("Invalid page number")
+    marker = f'[data-marker="pagination-button/page({int(number) + 1})"]'
+    link = pager.locator("a" + marker + ":visible")
+    if await link.count() != 1:
+        raise SearchDiscoveryError("No visible next page")
+    href = await link.get_attribute("href")
+    if not href or not is_same_origin(urljoin(page.url, href), origin):
+        raise SearchDiscoveryError("Unexpected pagination destination")
+    try:
+        await link.click(timeout=8_000)
+        await pager.locator(marker + '[aria-current="page"]').wait_for(timeout=12_000)
+    except PlaywrightTimeoutError as exc:
+        raise SearchDiscoveryError("Next page was not confirmed") from exc
+    await _wait_for_hydrated_results(page, "pagination")
+    cards = await _read_cards(page, origin, 50)
+    if not any(card["id"] not in previous for card in cards):
+        raise SearchDiscoveryError("Next page contains no new listing IDs")
+    return cards
+
+
+async def _read_cards(page: Page, origin: str, limit: int) -> list[dict[str, Any]]:
+    """Извлекает карточки из загруженной выдачи без переходов."""
+    if not is_same_origin(page.url, origin):
+        raise SearchDiscoveryError("Unexpected search page origin")
     raw = await page.evaluate(
         r"""
         (limit) => {
@@ -394,8 +463,8 @@ async def search_avito(
 
             const titles = [...root.querySelectorAll('[data-marker="item-title"]')];
             const items = titles.slice(0, limit).map(titleEl => {
-                const card = findCard(titleEl);
-                const href = titleEl.getAttribute('href');
+                const card = titleEl.closest('[data-marker="item"]') || findCard(titleEl);
+                const href = titleEl.closest('a[href]')?.getAttribute('href');
 
                 return {
                     id: null,
@@ -434,5 +503,6 @@ async def search_avito(
         except SearchDiscoveryError:
             continue
 
-    _validate_observed_result_options(results, options)
+    if not results:
+        raise SearchDiscoveryError("No readable listing cards on the results page")
     return results

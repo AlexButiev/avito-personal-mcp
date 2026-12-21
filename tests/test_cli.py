@@ -104,7 +104,9 @@ def test_installed_server_command_uses_sibling_console_script(
     scripts_dir.mkdir()
     python_executable = scripts_dir / "python"
     python_executable.touch()
-    server_command = scripts_dir / "avito-personal-mcp"
+    server_command = scripts_dir / (
+        "avito-personal-mcp.exe" if cli.os.name == "nt" else "avito-personal-mcp"
+    )
     server_command.touch()
     monkeypatch.setattr(cli.sys, "executable", str(python_executable))
 

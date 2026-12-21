@@ -16,7 +16,7 @@ from avito_personal_mcp.favorites import FavoritesDiscoveryError, discover_favor
 from avito_personal_mcp.listing_detail import ListingDetailError, discover_listing_detail
 from avito_personal_mcp.listings import ListingsDiscoveryError, discover_own_listings
 from avito_personal_mcp.profile import ProfileDiscoveryError, discover_current_profile
-from avito_personal_mcp.search import SearchDiscoveryError, search_avito
+from avito_personal_mcp.search import SearchDiscoveryError, read_current_results, search_avito
 from avito_personal_mcp.send_message import (
     SendMessageError,
     consume_confirmation,
@@ -178,13 +178,15 @@ async def avito_get_listing(reference: int | str) -> dict[str, object]:
 
 @mcp.tool()
 async def avito_search(
-    query: str,
+    query: str | None = None,
     limit: int = 10,
     min_price: int | None = None,
     max_price: int | None = None,
     sort: str | None = None,
+    current: bool = False,
+    next_page: bool = False,
 ) -> dict[str, object]:
-    """Search Avito read-only with observed generic price and sort controls."""
+    """Read open results with current=True. Add next_page=True to advance one page."""
 
     settings = Settings.from_env()
     try:
@@ -204,15 +206,19 @@ async def avito_search(
             }
 
         try:
-            results = await search_avito(
-                page,
-                settings.avito_origin,
-                query,
-                limit,
-                min_price,
-                max_price,
-                sort,
-            )
+            if next_page and not current:
+                raise SearchDiscoveryError("next_page requires current=True")
+            if current:
+                if query is not None or sort is not None:
+                    raise SearchDiscoveryError("Open results do not accept a query or sort")
+                results = await read_current_results(
+                    session.browser.contexts, settings.avito_origin, limit, min_price, max_price,
+                    next_page=next_page,
+                )
+            else:
+                results = await search_avito(
+                    page, settings.avito_origin, query or "", limit, min_price, max_price, sort
+                )
         except SearchDiscoveryError as exc:
             return {
                 "status": "search_unavailable",
@@ -222,6 +228,7 @@ async def avito_search(
         return {
             "status": "ok",
             "query": query,
+            **({"source": "current_page"} if current else {}),
             "count": len(results),
             "applied": {
                 "min_price": min_price,
