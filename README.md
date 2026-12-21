@@ -137,6 +137,8 @@ to copy a compact, structured result into a chat.
 
 ```bash
 avito-ai selfcheck
+avito-ai --compact search --current --max-price 5000 --limit 50
+avito-ai --compact search --next --limit 50
 avito-ai --compact search "мини ПК для HomeLab" --limit 10
 avito-ai --compact search "ноутбук" --min-price 10000 --max-price 100000 --sort price_asc --limit 10
 avito-ai listing OWN_LISTING_ID
@@ -145,6 +147,14 @@ avito-ai messages CHAT_ID --limit 20
 ```
 
 ### Search price and sort
+
+If the search form is unavailable, open a single Avito results tab manually.
+Use `search --current` (MCP: `avito_search(current=True)`) without a query or sort.
+This reads the first 50 loaded cards without navigation, applies price bounds
+locally, skips unreadable prices when filtering, then applies the output limit.
+Use `--next` instead of `--current` (MCP: `current=True, next_page=True`) to
+follow one visible numbered link. The server verifies the active page number
+and checks for new listing IDs. An unconfirmed transition is not retried.
 
 `avito_search` accepts optional `min_price`, `max_price`, and `sort` arguments;
 the same options are exposed by `avito-ai search` as `--min-price`,
@@ -159,7 +169,7 @@ maximum cannot be below the minimum. Supported sort values are:
 The server uses Avito's rendered price inputs and sort menu, then verifies that
 the visible result set refreshed. It does not construct undocumented search
 URLs or pass arbitrary filter selectors from a client. Category-specific
-filters, location, and pagination are intentionally deferred until each has
+filters and location are intentionally deferred until each has
 its own stable UI observation and fail-closed acceptance.
 
 A bare numeric ID is deliberately supported only for one of **your own**

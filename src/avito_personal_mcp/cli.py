@@ -112,7 +112,10 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser("chats", help="show visible Avito chats")
 
     search = subparsers.add_parser("search", help="search Avito")
-    search.add_argument("query")
+    source = search.add_mutually_exclusive_group(required=True)
+    source.add_argument("query", nargs="?")
+    source.add_argument("--current", action="store_true", help="read the open results page")
+    source.add_argument("--next", action="store_true", help="read the next results page")
     search.add_argument("--limit", type=int, default=10)
     search.add_argument("--min-price", type=int)
     search.add_argument("--max-price", type=int)
@@ -155,6 +158,8 @@ def command_to_tool(args: argparse.Namespace) -> tuple[str, dict[str, object]]:
     if args.command == "search":
         return "avito_search", {
             "query": args.query,
+            **({"current": True} if args.current or args.next else {}),
+            **({"next_page": True} if args.next else {}),
             "limit": args.limit,
             "min_price": args.min_price,
             "max_price": args.max_price,
@@ -201,6 +206,9 @@ async def async_main(argv: list[str] | None = None) -> int:
 
 
 def main() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     raise SystemExit(asyncio.run(async_main()))
 
 

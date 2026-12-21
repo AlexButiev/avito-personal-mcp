@@ -64,7 +64,7 @@ as a permanent product limit.
 | --- | --- | --- | --- | --- |
 | Connection and safe diagnostics | `avito_selfcheck` | Read | Complete foundation | Returns aggregate tab state only, never tab URLs or titles; CDP must stay loopback-only. |
 | Current profile | `avito_me` | Read | Complete foundation | Fails closed on unavailable authentication. |
-| Search and result cards | `avito_search` | Read | First useful slice complete | Text query, non-negative price bounds, and a fixed observed sort set (`default`, price asc/desc, date, discount) are supported through visible UI controls. Location, category-specific filters, and pagination remain deferred until separately observed and accepted. |
+| Search and result cards | `avito_search` | Read | First useful slice complete | Text query, price bounds and fixed sort options are supported. Open results support local price filtering and one visible next-page link per call. Location and category-specific filters remain deferred. |
 | Listing detail | `avito_get_listing` | Read | Complete foundation | A bare numeric ID is intentionally limited to the user's own listings; another listing requires its exact supplied same-origin URL. The server never constructs a URL from an ID. |
 | Own listing overview | `avito_my_listings` | Read | Complete foundation | Listing lifecycle, editing, reactivation, and price changes remain deferred writes. |
 | Favorites overview | `avito_favorites` | Read | Complete foundation | Add/remove favorites is valuable but must be a separately guarded write. |

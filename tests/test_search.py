@@ -157,8 +157,9 @@ def test_normalize_search_result_rejects_off_origin_url(href: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_submit_search_waits_for_readiness_before_one_visible_click() -> None:
-    """The observed client-side action is ready after the settle interval."""
+@pytest.mark.parametrize("visible", [True, False])
+async def test_submit_search_once(visible: bool) -> None:
+    """Проверяет однократную отправку кнопкой или клавишей Enter."""
 
     class FakeResponse:
         status = 200
@@ -177,12 +178,32 @@ async def test_submit_search_waits_for_readiness_before_one_visible_click() -> N
                 return int(self.page.submit_clicks == 1)
             return 1
 
-        async def fill(self, value: str) -> None:
-            assert self.selector == SEARCH_INPUT_SELECTOR
+        async def fill(self, value: str, **kwargs: object) -> None:
+            assert self.selector == SEARCH_INPUT_SELECTOR + ":visible"
             self.page.filled_query = value
 
-        async def click(self) -> None:
-            assert self.selector == SEARCH_SUBMIT_SELECTOR
+        async def input_value(self, **kwargs: object) -> str | None:
+            """Возвращает введённый запрос."""
+            return self.page.filled_query
+
+        async def is_visible(self) -> bool:
+            """Задаёт видимость кнопки."""
+            return visible
+
+        async def press(self, key: str, **kwargs: object) -> None:
+            """Проверяет отправку с клавиатуры."""
+            assert not visible and key == "Enter"
+            assert self.selector == SEARCH_INPUT_SELECTOR + ":visible"
+            self.submit()
+
+        async def click(self, **kwargs: object) -> None:
+            if self.selector == SEARCH_INPUT_SELECTOR + ":visible":
+                return
+            assert visible and self.selector == SEARCH_SUBMIT_SELECTOR + ":visible"
+            self.submit()
+
+        def submit(self) -> None:
+            """Имитирует переход к выдаче."""
             assert self.page.settling_waits == [1_500]
             self.page.submit_clicks += 1
             self.page.url = "https://www.avito.ru/syktyvkar/noutbuki"
@@ -193,6 +214,10 @@ async def test_submit_search_waits_for_readiness_before_one_visible_click() -> N
             self.filled_query: str | None = None
             self.submit_clicks = 0
             self.settling_waits: list[int] = []
+
+        async def wait_for_load_state(self, state: str, **_: object) -> None:
+            """Проверяет ожидание загрузки."""
+            assert state == "load"
 
         async def goto(self, url: str, **_: object) -> FakeResponse:
             self.url = url
